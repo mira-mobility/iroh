@@ -1581,6 +1581,7 @@ mod tests {
                 port: 0,
                 is_required: true,
                 is_default: true,
+                device: None,
             }]
             .into_iter(),
         );
