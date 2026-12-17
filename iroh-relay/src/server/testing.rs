@@ -67,6 +67,7 @@ pub fn relay_config() -> RelayConfig {
         access: Arc::new(AllowAll),
         min_protocol_version: crate::http::ProtocolVersion::OLDEST,
         relay_urls: None,
+        hide_server_info: false,
         http_listener: None,
     }
 }

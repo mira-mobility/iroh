@@ -42,6 +42,8 @@ const X_IROH_NODE_ID_DEPRECATED: &str = "X-Iroh-NodeId";
 const ENV_HTTP_BEARER_TOKEN: &str = "IROH_RELAY_HTTP_BEARER_TOKEN";
 /// Environment variable to verify relay access (without an external auth service)
 const ENV_RELAY_ACCESS_TOKEN: &str = "IROH_RELAY_ACCESS_TOKEN";
+/// Forces [`Config::hide_server_info`] on when set to `1` or `true`.
+const ENV_HIDE_SERVER_INFO: &str = "IROH_RELAY_HIDE_SERVER_INFO";
 /// Environment variable to override the ACME directory URL.
 const ENV_ACME_URL: &str = "IROH_RELAY_ACME_URL";
 /// Environment variable to trust an additional CA for the ACME server's TLS certificate.
@@ -174,6 +176,13 @@ struct Config {
     /// `relay_urls` to be configured.
     #[serde(default, with = "protocol_version_serde")]
     min_protocol_version: Option<ProtocolVersion>,
+    /// Hide the iroh identity from the plain-HTTP surface.
+    ///
+    /// `GET /` returns a bare `200` (no "Iroh Relay" landing page) and `/healthz` drops
+    /// the version/git hash. Can also be forced on with `IROH_RELAY_HIDE_SERVER_INFO=1`.
+    /// Defaults to `false`.
+    #[serde(default)]
+    hide_server_info: bool,
 }
 
 /// Serde helper that serializes and deserializes an optional [`ProtocolVersion`] as its
@@ -477,6 +486,7 @@ impl Default for Config {
             access: AccessConfig::Everyone,
             relay_urls: None,
             min_protocol_version: None,
+            hide_server_info: false,
         }
     }
 }
@@ -681,6 +691,12 @@ impl Config {
     }
 }
 
+/// Whether `IROH_RELAY_HIDE_SERVER_INFO` is set to `1` or `true`.
+fn env_hide_server_info() -> bool {
+    std::env::var(ENV_HIDE_SERVER_INFO)
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::registry()
@@ -874,6 +890,7 @@ async fn build_relay_config(cfg: Config) -> Result<relay::ServerConfig> {
         relay_config.listen_backlog = cfg.listen_backlog;
         relay_config.access = cfg.access.clone().try_into()?;
         relay_config.relay_urls = cfg.relay_urls();
+        relay_config.hide_server_info = cfg.hide_server_info || env_hide_server_info();
         relay_config.min_protocol_version =
             cfg.min_protocol_version.unwrap_or(ProtocolVersion::OLDEST);
         if relay_config.relay_urls.is_none() {
@@ -929,6 +946,27 @@ mod tests {
             Some(NonZeroU32::try_from(800).unwrap())
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hide_server_info_config() -> Result {
+        // Only checks the file-based setting; the env override is not touched here
+        // to avoid racing with other tests on process-global state.
+        if env_hide_server_info() {
+            return Ok(());
+        }
+        let relay = build_relay_config(Config::from_str("")?)
+            .await?
+            .relay
+            .expect("relay config");
+        assert!(!relay.hide_server_info);
+
+        let relay = build_relay_config(Config::from_str("hide_server_info = true")?)
+            .await?
+            .relay
+            .expect("relay config");
+        assert!(relay.hide_server_info);
         Ok(())
     }
 

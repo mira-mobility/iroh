@@ -156,6 +156,12 @@ pub struct RelayConfig {
     ///
     /// Required to offer [`ProtocolVersion::V3`]. See [`RelayServiceBuilder::relay_urls`].
     pub relay_urls: Option<RelayUrls>,
+    /// Hide the iroh identity from the plain-HTTP surface.
+    ///
+    /// When `true`, `GET /` and `GET /index.html` return a bare `200` with an empty body
+    /// instead of the "Iroh Relay" landing page, and `GET /healthz` returns only
+    /// `{"status":"ok"}` without the `version` / `git_hash` fields. Defaults to `false`.
+    pub hide_server_info: bool,
     /// Pre-bound listener for the HTTP server, used instead of binding
     /// [`Self::http_bind_addr`].
     ///
@@ -180,6 +186,7 @@ impl RelayConfig {
             access: Arc::new(AllowAll),
             min_protocol_version: ProtocolVersion::OLDEST,
             relay_urls: None,
+            hide_server_info: false,
             http_listener: None,
         }
     }
@@ -817,6 +824,7 @@ impl Server {
                 let key_cache_capacity = relay_config
                     .key_cache_capacity
                     .unwrap_or(DEFAULT_KEY_CACHE_CAPACITY);
+                let hide_server_info = relay_config.hide_server_info;
                 let mut builder = http_server::ServerBuilder::new(relay_bind)
                     .metrics(metrics.server.clone())
                     .headers(headers)
@@ -829,11 +837,19 @@ impl Server {
                     .access(relay_config.access)
                     .min_protocol_version(relay_config.min_protocol_version)
                     .relay_urls(relay_config.relay_urls)
-                    .request_handler(Method::GET, "/", Box::new(root_handler))
-                    .request_handler(Method::GET, "/index.html", Box::new(root_handler))
+                    .request_handler(Method::GET, "/", root_handler_for(hide_server_info))
+                    .request_handler(
+                        Method::GET,
+                        "/index.html",
+                        root_handler_for(hide_server_info),
+                    )
                     .request_handler(Method::GET, probe_route(), Box::new(probe_handler))
                     .request_handler(Method::GET, "/robots.txt", Box::new(robots_handler))
-                    .request_handler(Method::GET, "/healthz", Box::new(healthz_handler));
+                    .request_handler(
+                        Method::GET,
+                        "/healthz",
+                        healthz_handler_for(hide_server_info),
+                    );
                 if let Some(cfg) = relay_config.limits.client_rx {
                     builder = builder.client_rx_ratelimit(cfg);
                 }
@@ -1112,6 +1128,48 @@ async fn relay_supervisor(
     ret
 }
 
+/// Selects the `/` handler: the landing page, or an empty `200` when hiding server info.
+fn root_handler_for(hide_server_info: bool) -> http_server::HyperHandler {
+    if hide_server_info {
+        Box::new(hidden_root_handler)
+    } else {
+        Box::new(root_handler)
+    }
+}
+
+/// Selects the `/healthz` handler: with or without version info.
+fn healthz_handler_for(hide_server_info: bool) -> http_server::HyperHandler {
+    if hide_server_info {
+        Box::new(hidden_healthz_handler)
+    } else {
+        Box::new(healthz_handler)
+    }
+}
+
+/// `/` when [`RelayConfig::hide_server_info`] is set: a bare `200` with no body.
+fn hidden_root_handler(
+    _r: Request<Incoming>,
+    response: ResponseBuilder,
+) -> HyperResult<Response<BytesBody>> {
+    response
+        .status(StatusCode::OK)
+        .body(body_empty())
+        .map_err(|err| Box::new(err) as HyperError)
+}
+
+/// `/healthz` when [`RelayConfig::hide_server_info`] is set: status only.
+fn hidden_healthz_handler(
+    _r: Request<Incoming>,
+    response: ResponseBuilder,
+) -> HyperResult<Response<BytesBody>> {
+    let body: BytesBody = Box::new(Full::from(r#"{"status":"ok"}"#));
+    response
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .map_err(|err| Box::new(err) as HyperError)
+}
+
 fn root_handler(
     _r: Request<Incoming>,
     response: ResponseBuilder,
@@ -1335,8 +1393,15 @@ mod tests {
     }
 
     async fn spawn_local_relay() -> std::result::Result<Server, SpawnError> {
+        spawn_local_relay_with(false).await
+    }
+
+    async fn spawn_local_relay_with(
+        hide_server_info: bool,
+    ) -> std::result::Result<Server, SpawnError> {
         let mut relay = RelayConfig::new((Ipv4Addr::LOCALHOST, 0));
         relay.key_cache_capacity = Some(1024);
+        relay.hide_server_info = hide_server_info;
         Server::spawn(ServerConfig {
             relay: Some(relay),
             quic: None,
@@ -1423,6 +1488,32 @@ mod tests {
         assert_eq!(response.status(), 200);
         let body = response.text().await.unwrap();
         assert!(body.contains("iroh.computer"));
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_hide_server_info() {
+        let server = spawn_local_relay_with(true).await.unwrap();
+        let base = format!("http://{}", server.http_addr().unwrap());
+
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(ring_config())
+            .build()
+            .unwrap();
+        for path in ["/", "/index.html"] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            assert!(response.text().await.unwrap().is_empty(), "{path}");
+        }
+        let response = client.get(format!("{base}/healthz")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.text().await.unwrap(), r#"{"status":"ok"}"#);
+
+        // Without the flag, /healthz still reports the version.
+        let server = spawn_local_relay().await.unwrap();
+        let url = format!("http://{}/healthz", server.http_addr().unwrap());
+        let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+        assert!(body.contains("\"version\""), "{body}");
     }
 
     #[tokio::test]
